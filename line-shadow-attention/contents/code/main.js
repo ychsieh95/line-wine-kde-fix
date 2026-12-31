@@ -23,3 +23,16 @@ function watch(w) {
 
 workspace.windowList().forEach(watch);
 workspace.windowAdded.connect(watch);
+
+// Plasma's taskbar activates a window's transient child instead of the window
+// itself (libtaskmanager, WaylandTasksModel::requestActivate). For LINE that
+// child is a shadow window, so clicking the taskbar icon did nothing. Pass the
+// focus on to the real LINE window. The KWin rule for these windows must not
+// force "accept focus = no", or KWin ignores the click before this can run.
+workspace.windowActivated.connect(w => {
+    if (!isLineShadow(w)) return;
+    // While LINE is being minimized, KWin briefly focuses a shadow. Leave that
+    // alone, or LINE would pop straight back up.
+    const main = w.transientFor;
+    if (main && !main.minimized && !w.minimized) workspace.activeWindow = main;
+});
