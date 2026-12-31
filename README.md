@@ -216,7 +216,7 @@ xprop -id <視窗ID> | grep _NET_WM_STATE            # 不應再有 ABOVE / STAY
 
 > 此節記錄在下表環境照第二、三節操作時遇到的差異與修正，均已實測。
 
-> **一鍵安裝：** 執行 `./install.sh` 即可完成本節的字型、修正程式、Bottles 程式項目、KWin 規則與 KWin 腳本，可重複執行。之後完全重新啟動 LINE。以下為各步驟的說明。
+> **一鍵安裝：** 執行 `./install.sh` 即可完成本節的字型、修正程式、Bottles 程式項目、KWin 規則、KWin 腳本與系統匣圖示服務，可重複執行。之後完全重新啟動 LINE。以下為各步驟的說明。
 
 ### 測試環境
 
@@ -267,6 +267,21 @@ venv/bin/python make_seguiemj.py \
 
 > 字型內容仍是 OpenMoji（CC BY-SA 4.0），只改了字型名稱，不是微軟的 Segoe UI Emoji。
 
+### LINE 自己關閉（Noto Color Emoji）
+
+**症狀：** LINE 不定時自己消失，沒有任何錯誤訊息。
+
+**根因（依 LINE 26.7.0.4043 的當機記錄）：** LINE 的 Qt 當時正在建立「Noto Color Emoji」字型。這個 Bottles 內建的字型只有點陣圖，所以 Wine 的 `GetOutlineTextMetrics` 不會回傳資料。Qt 6.6 沒有檢查這種情況，直接讀取未初始化的記憶體（`QWindowsFontEngine::getCMap`）。會不會當掉要看記憶體裡殘留的內容，所以看起來像隨機發生。
+
+**修正：** 把 `seguiemj.ttf` 複製一份放進 Bottle 的 Fonts 資料夾，內部名稱改為「Noto Color Emoji」，版本號設高。Wine 會先載入這個資料夾，同名字型以版本高的為準，LINE 就會拿到黑白輪廓版。`install.sh` 會自動處理，手動作法：
+
+```bash
+venv/bin/python make_notoemj.py seguiemj.ttf notoemj.ttf
+cp notoemj.ttf <Bottle>/drive_c/windows/Fonts/notoemj.ttf
+```
+
+不需要註冊登錄檔，之後完全重新啟動 LINE。登錄檔的 `FontSubstitutes` 無效，因為 Wine 會優先用已安裝的同名字型。
+
 ### 修正程式：由啟動腳本自動啟動
 
 - 加入 Bottles「Programs」可用指令：`flatpak run --command=bottles-cli com.usebottles.bottles add -b Line -n line_strip_fixer -p <Bottle>/drive_c/line_strip_fixer.exe`
@@ -288,7 +303,22 @@ flatpak run --command=bottles-cli \
 
 ### KWin 視窗規則：類別是 `line.exe`
 
-第三節的規則在此環境要把視窗類別改成 `line.exe`（完全符合），其餘相同（標題正規表示式 `^\s*$`；強制略過切換器、工作列、頁面程式）。也可直接執行 `line-shadow-rule.sh` 建立。
+第三節的規則在此環境要把視窗類別改成 `line.exe`（完全符合），其餘相同（標題正規表示式 `^\s*$`；強制略過切換器、工作列、頁面程式），並**強制「保持在最上層」= 否**。也可直接執行 `line-shadow-rule.sh` 建立；規則已存在時會原地更新。
+
+### 陰影仍蓋在其他視窗上（「保持在最上層」卡住）
+
+**症狀：** 修正程式與規則都已生效，陰影線有時仍會蓋在其他視窗上。重開 LINE 可能恢復正常，但之後還可能再出現。
+
+**根本原因：** 規則與 Wine 的 X11 驅動互相卡死（在 11.21 發現；`kron4ek-wine-proton-11.0-2` 也一樣）：
+
+1. 陰影視窗轉為受管理時若是 topmost，就會帶有 `_NET_WM_STATE_ABOVE`。
+2. 規則強制加上三個「略過」狀態。Wine 沒有要求過這些狀態，所以下次更新時會想移除。
+3. Wine 一次只送一個狀態變更，並等待 KWin 回應。它先要求移除 `SKIP_SWITCHER`，但規則強制保留，狀態沒有變化，也就沒有回應。
+4. Wine 一直等待，永遠不會要求移除 `ABOVE`。修正程式只看得到 Windows 端，那邊的 topmost 已清除，所以不會重試。
+
+以測試程式重現：有規則時 16 個視窗全部卡住，沒有規則時 0 個。
+
+**修正：** 在同一條規則強制「保持在最上層」= 否，KWin 就不會把這些視窗放到最上層。`xprop` 仍可能顯示殘留的 `ABOVE`，KWin 會忽略它（見下方驗證方式）。
 
 ### 工作列圖示一直是橘色（demands attention）
 
@@ -333,6 +363,22 @@ qdbus6 org.kde.KWin /KWin reconfigure
 1. 陰影視窗的 KWin 規則**不要**設定「接受焦點 = 否」。`line-shadow-rule.sh` 不會加上這一項，但也不會移除，手動加過的話要自己刪除。
 2. `line-shadow-attention/` 腳本會在陰影視窗取得焦點時，立刻把焦點轉給 LINE 主視窗。LINE 正在最小化時則不轉移，否則視窗會馬上彈回來。
 
+### 點系統匣圖示打不開 LINE
+
+**症狀：** LINE 關到系統匣後，用滑鼠點系統匣圖示沒有反應，點兩下也一樣。
+
+**根因（Plasma 6.6.7、Xwayland 24.1.10）：** 每次點擊 Wine 的系統匣圖示，KDE 的 `xembedsniproxy` 都會把一個看不見的 32×32 視窗移到滑鼠下方，然後留在那裡。X11 端已標記這個視窗可以點穿（輸入範圍是空的），但在 Wayland 下它仍會擋住之後對圖示的點擊。LINE 通常要點兩下才會開，第二下因此永遠傳不到。
+
+**修正：** 使用者服務 `line-tray-fix/` 會在這個視窗移到滑鼠下方時，立刻把它移到螢幕外。它只處理含有 Wine 系統匣圖示（類別 `explorer.exe`）的視窗。`install.sh` 會編譯它（需要 `gcc` 與 `libx11-dev`），並設定為登入時自動啟動。
+
+```bash
+systemctl --user status line-tray-fix                 # 應為 active
+systemctl --user disable --now line-tray-fix          # 停用
+```
+
+- 請**快速點兩下**圖示來開啟 LINE。只點一下時，點擊有送到，但不一定會開，原因不明。
+- 要用真的滑鼠測試。用 D-Bus 呼叫圖示的 `Activate` 會繞過面板，滑鼠點不到時它仍然會成功。
+
 ### 驗證
 
 ```bash
@@ -340,6 +386,8 @@ xwininfo -root -tree | grep '"line.exe"'            # 陰影視窗約 11 像素�
 xwininfo -id <視窗ID> | grep -i override            # 應為 Override Redirect State: no
 xprop -id <視窗ID> _NET_WM_STATE                    # 應有 SKIP_TASKBAR、SKIP_PAGER、_KDE_NET_WM_STATE_SKIP_SWITCHER，且沒有 DEMANDS_ATTENTION
 ```
+
+`xprop` 仍可能列出 `ABOVE / STAYS_ON_TOP`。要看 KWin 實際採用的狀態，請執行 `qdbus6 org.kde.KWin /KWin org.kde.KWin.queryWindowInfo` 再點選陰影，`keepAbove` 應為 `false`。
 
 ---
 
@@ -351,12 +399,14 @@ xprop -id <視窗ID> _NET_WM_STATE                    # 應有 SKIP_TASKBAR、SK
 - 修正程式只針對 `line.exe` 的存活決定結束時機；若 LINE 的執行檔名稱改變需要同步調整原始碼。
 - `kron4ek-wine` 11.20 在既有前綴上初始化失敗（`run_wineboot` 錯誤），原因未確定。
 - `kron4ek-wine-11.21` 下無法顯示彩色 emoji，只能用黑白版（見第四節）。
+- 系統匣圖示要點兩下，只點一下不一定會開啟 LINE（見第四節）。
+- 關閉 LINE 後，等它的 Wine 程序都結束再重新開啟。曾有一次啟動與關閉重疊，結果啟動卡住，Bottle 裡有簽章的系統檔也被覆寫，LINE 因此顯示「Security verification failed」（`NO_SIGNATURE`）。遇到時請重做第一節的簽章步驟。
 
 ## 出處與授權
 
 - 自簽名簽章繞過方法：sonyandy123，巴哈姆特討論串（連結見上）。本倉庫僅用自己的文字整理，原文與圖片的著作權屬原作者；公開前建議向原作者確認轉載方式。
 - Emoji 解法、視窗穿透分析與 `line_strip_fixer`：本專案作者在排查中取得，非上述文章內容。
-- 第四節與 `install.sh`、`make_seguiemj.py`、`line-shadow-rule.sh`、`line-shadow-attention/`：在 Plasma Wayland + kron4ek-wine-11.21 環境實測後加入。Emoji 字型內容為 OpenMoji（CC BY-SA 4.0）。
+- 第四節與 `install.sh`、`make_seguiemj.py`、`make_notoemj.py`、`line-shadow-rule.sh`、`line-shadow-attention/`、`line-tray-fix/`：在 Plasma Wayland + kron4ek-wine-11.21 環境實測後加入。兩個 Emoji 字型的內容都是 OpenMoji（CC BY-SA 4.0）。
 - 視窗修正思路參考：Fusion 360 Linux 專案對 `WS_EX_APPWINDOW` 的處理，以及 WineHQ bug 60191 對 owned tool window 的描述。
 - 授權請依你的倉庫設定（例如 MIT）自行加入 `LICENSE`。
 

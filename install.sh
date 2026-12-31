@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 
 # Install the LINE emoji and window shadow fixes (see README.md section 4):
-#   1. Black-and-white OpenMoji font named "Segoe UI Emoji" in the bottle
+#   1. Black-and-white OpenMoji font named "Segoe UI Emoji" in the bottle, and a
+#      copy named "Noto Color Emoji" that stops LINE crashing on the bitmap font
 #   2. line_strip_fixer.exe in the bottle's C:\ and its Bottles program entry
 #   3. KWin window rule that hides LINE's shadow windows from Alt+Tab/taskbar
 #   4. KWin script that stops the shadow windows turning LINE's icon orange
+#   5. User service that keeps LINE's system tray icon clickable
 #
 # Safe to run again.
 # Environment overrides:
 #   BOTTLE_NAME=Line          bottle to install into
 #   OPENMOJI_ZIP=<path>       use a downloaded openmoji-font.zip instead of downloading
-#   FORCE_FONT=1              rebuild the emoji font even if it is already installed
+#   FORCE_FONT=1              rebuild the emoji fonts even if they are already installed
 
 # Exit immediately if a command exits with a non-zero status
 set -e
@@ -33,6 +35,7 @@ OPENMOJI_VERSION="17.0.0"
 OPENMOJI_URL="https://github.com/hfg-gmuend/openmoji/releases/download/$OPENMOJI_VERSION/openmoji-font.zip"
 FONT_REG_KEY='HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
 KWIN_SCRIPT_ID="line-shadow-attention"
+TRAY_FIX_ID="line-tray-fix"
 
 bottles_cli() {
     flatpak run --command=bottles-cli com.usebottles.bottles "$@"
@@ -52,13 +55,22 @@ command -v x86_64-w64-mingw32-gcc >/dev/null || missing+=(mingw-w64)
 command -v curl >/dev/null || missing+=(curl)
 command -v unzip >/dev/null || missing+=(unzip)
 python3 -c 'import ensurepip, venv' 2>/dev/null || missing+=(python3-venv)
+command -v gcc >/dev/null || missing+=(build-essential)
+[ -f /usr/include/X11/Xlib.h ] || missing+=(libx11-dev)
 if [ ${#missing[@]} -gt 0 ]; then
     info "Installing missing packages: ${missing[*]}..."
     sudo apt-get update
     sudo apt-get install -y "${missing[@]}"
 fi
 
-# 1. Emoji font
+# Create a throwaway Python environment with fonttools, once per run
+setup_fonttools() {
+    [ -x "$WORK_DIR/venv/bin/pip" ] && return
+    python3 -m venv "$WORK_DIR/venv"
+    "$WORK_DIR/venv/bin/pip" install -q fonttools
+}
+
+# 1. Emoji fonts
 FONT_DST="$BOTTLE_DIR/drive_c/windows/Fonts/seguiemj.ttf"
 if [ -f "$FONT_DST" ] && [ "${FORCE_FONT:-0}" != 1 ]; then
     note "Emoji font already installed, skipping (set FORCE_FONT=1 to rebuild)."
@@ -71,8 +83,7 @@ else
     unzip -q -j "$zip_path" \
         "OpenMoji-color-glyf_colr_0/OpenMoji-color-glyf_colr_0.ttf" \
         "OpenMoji-black-glyf/OpenMoji-black-glyf.ttf" -d "$WORK_DIR/font"
-    python3 -m venv "$WORK_DIR/venv"
-    "$WORK_DIR/venv/bin/pip" install -q fonttools
+    setup_fonttools
     "$WORK_DIR/venv/bin/python" -I "$SCRIPT_DIR/make_seguiemj.py" \
         "$WORK_DIR/font/OpenMoji-color-glyf_colr_0.ttf" \
         "$WORK_DIR/font/OpenMoji-black-glyf.ttf" \
@@ -85,6 +96,20 @@ fi
 info "Registering the emoji font in the bottle's registry..."
 bottles_cli reg add -b "$BOTTLE_NAME" -k "$FONT_REG_KEY" \
     -v "Segoe UI Emoji (TrueType)" -d "seguiemj.ttf" -t REG_SZ >/dev/null
+
+# Same glyphs under the name "Noto Color Emoji" (see make_notoemj.py).
+# Wine picks it up from the Fonts folder, so it needs no registry entry.
+NOTO_DST="$BOTTLE_DIR/drive_c/windows/Fonts/notoemj.ttf"
+if [ -f "$NOTO_DST" ] && [ "${FORCE_FONT:-0}" != 1 ]; then
+    note "Noto Color Emoji stand-in already installed, skipping."
+else
+    info "Building the Noto Color Emoji stand-in..."
+    setup_fonttools
+    "$WORK_DIR/venv/bin/python" -I "$SCRIPT_DIR/make_notoemj.py" "$FONT_DST" "$WORK_DIR/notoemj.ttf"
+    cp "$WORK_DIR/notoemj.ttf" "$NOTO_DST.new"
+    mv -f "$NOTO_DST.new" "$NOTO_DST"
+    ok "Installed $NOTO_DST"
+fi
 
 # 2. line_strip_fixer.exe
 info "Building line_strip_fixer.exe..."
@@ -117,4 +142,15 @@ kwriteconfig6 --file kwinrc --group Plugins --key "${KWIN_SCRIPT_ID}Enabled" tru
 qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$KWIN_SCRIPT_ID" >/dev/null || true
 qdbus6 org.kde.KWin /KWin reconfigure >/dev/null
 
-ok "LINE emoji and window shadow fixes installed. Fully restart LINE (stop the bottle's processes) to apply them."
+# 5. Tray icon service
+info "Installing the user service '$TRAY_FIX_ID'..."
+gcc -Wall -Wextra -O2 "$SCRIPT_DIR/$TRAY_FIX_ID/$TRAY_FIX_ID.c" -o "$WORK_DIR/$TRAY_FIX_ID" -lX11
+install -D -m 755 "$WORK_DIR/$TRAY_FIX_ID" "$HOME/.local/bin/bottles-line/$TRAY_FIX_ID/$TRAY_FIX_ID"
+install -D -m 644 "$SCRIPT_DIR/$TRAY_FIX_ID/$TRAY_FIX_ID.service" \
+    "$HOME/.config/systemd/user/$TRAY_FIX_ID.service"
+systemctl --user daemon-reload
+systemctl --user enable "$TRAY_FIX_ID.service"
+systemctl --user restart "$TRAY_FIX_ID.service"
+ok "Installed and started $TRAY_FIX_ID"
+
+ok "LINE emoji, window shadow and tray icon fixes installed. Fully restart LINE (stop the bottle's processes) to apply them."
